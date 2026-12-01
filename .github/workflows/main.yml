@@ -1,1 +1,351 @@
+# ZWRT 云编译（GitHub Actions）
+# 仓库：https://github.com/walter935581890/ZWRT
+# 放置路径：.github/workflows/zwrt-cloud-build.yml
+# 用法：Actions → 「ZWRT 云编译」→ Run workflow
+#   device      选机型（all = 6 机型矩阵并行）
+#   各 p_* 开关  勾选即把对应插件编进固件，不勾则不编（显式 is not set，不会被默认带进来）
+#   extra_packages  还想额外加的包，逗号分隔
+# 产物：Actions 页面 Artifact（每个机型一份），可选自动发 Release
+
+name: ZWRT 云编译
+
+on:
+  workflow_dispatch:
+    inputs:
+      device:
+        description: '机型（all = 六机型并行矩阵）'
+        required: true
+        type: choice
+        default: star_sg350h
+        options:
+          - star_sg350h
+          - zte_f7005mv3
+          - zte_g7615
+          - zte_g7615av5
+          - zte_zxslc-sr1010
+          - zte_zxslc-sr1010-max
+          - all
+      p_iptv:
+        description: '插件：ZTE IPTV（luci-app-zte-iptv + omcproxy + MSD + 中文包）'
+        required: false
+        type: boolean
+        default: false
+      p_prism:
+        description: '插件：luci-app-prism（透明代理 + NPU TUN 直通）'
+        required: false
+        type: boolean
+        default: false
+      p_flowproxy:
+        description: '插件：luci-app-flowproxy（FlowProxy 分流）'
+        required: false
+        type: boolean
+        default: false
+      p_dae:
+        description: '插件：dae（eBPF 透明代理服务）'
+        required: false
+        type: boolean
+        default: false
+      p_mcfast:
+        description: '插件：mcfast（eBPF 组播快速转发）'
+        required: false
+        type: boolean
+        default: false
+      p_fwupdate:
+        description: '插件：fwupdate + luci-app-fwupdate（在线检测/升级）'
+        required: false
+        type: boolean
+        default: false
+      p_lxc:
+        description: '插件：luci-app-lxc（LXC 容器管理）'
+        required: false
+        type: boolean
+        default: false
+      p_aerowrt:
+        description: '主题：luci-theme-aerowrt'
+        required: false
+        type: boolean
+        default: false
+      extra_packages:
+        description: '额外包（逗号分隔，例：tcpdump,luci-app-upnp,nano）'
+        required: false
+        default: ''
+      strip_packages:
+        description: '额外剔除的包（逗号分隔，例：luci-app-zte-iptv）'
+        required: false
+        default: ''
+      with_initramfs:
+        description: '同时生成 initramfs（救砖/免刷调试用，编译时间略增）'
+        required: false
+        type: boolean
+        default: true
+      publish_release:
+        description: '编译成功后在 Releases 发布固件（tag: zwrt-<run_number>）'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: zwrt-cloud-build-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CCACHE_DIR: ${{ github.workspace }}/.ccache
+  CCACHE_MAXSIZE: 2G
+
+jobs:
+  # 一台还是六台，先算成矩阵
+  prepare:
+    name: 解析机型
+    runs-on: ubuntu-latest
+    outputs:
+      devices: ${{ steps.calc.outputs.devices }}
+    steps:
+      - id: calc
+        shell: bash
+        env:
+          DEVICE: ${{ inputs.device }}
+        run: |
+          ALL='["star_sg350h","zte_f7005mv3","zte_g7615","zte_g7615av5","zte_zxslc-sr1010","zte_zxslc-sr1010-max"]'
+          if [ "$DEVICE" = "all" ]; then
+            echo "devices=$ALL" >> "$GITHUB_OUTPUT"
+          else
+            echo "devices=[\"$DEVICE\"]" >> "$GITHUB_OUTPUT"
+          fi
+          echo "本次机型: $DEVICE"
+
+  build:
+    name: 编译 ${{ matrix.device }}
+    needs: prepare
+    runs-on: ubuntu-22.04
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        device: ${{ fromJSON(needs.prepare.outputs.devices) }}
+    env:
+      DEVICE: ${{ matrix.device }}
+      PLUGIN_IPTV: ${{ inputs.p_iptv }}
+      PLUGIN_PRISM: ${{ inputs.p_prism }}
+      PLUGIN_FLOWPROXY: ${{ inputs.p_flowproxy }}
+      PLUGIN_DAE: ${{ inputs.p_dae }}
+      PLUGIN_MCFAST: ${{ inputs.p_mcfast }}
+      PLUGIN_FWUPDATE: ${{ inputs.p_fwupdate }}
+      PLUGIN_LXC: ${{ inputs.p_lxc }}
+      THEME_AEROWRT: ${{ inputs.p_aerowrt }}
+      EXTRA: ${{ inputs.extra_packages }}
+      STRIP: ${{ inputs.strip_packages }}
+      INITRAMFS: ${{ inputs.with_initramfs }}
+    steps:
+      - name: 检出源码
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: 清理磁盘
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost \
+                      "$AGENT_TOOLSDIRECTORY" 2>/dev/null || true
+          df -h /
+
+      - name: 增加 swap（防 OOM）
+        run: |
+          sudo fallocate -l 4G /swapfile || sudo dd if=/dev/zero of=/swapfile bs=1M count=4096
+          sudo chmod 600 /swapfile
+          sudo mkswap /swapfile
+          sudo swapon /swapfile
+          free -h
+
+      - name: 安装编译依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang flex bison g++ gawk gcc-multilib g++-multilib \
+            gettext git libncurses5-dev libncursesw5-dev libssl-dev libelf-dev zlib1g-dev \
+            python3 python3-setuptools python3-pyelftools \
+            rsync swig unzip file wget bc cpio kmod device-tree-compiler u-boot-tools \
+            libtool automake autoconf pkgconf
+          ccache --version || sudo apt-get install -y ccache
+
+      - name: 缓存源码包 dl/
+        uses: actions/cache@v4
+        with:
+          path: dl
+          key: dl-${{ matrix.device }}-${{ hashFiles('feeds.conf.default') }}
+          restore-keys: |
+            dl-${{ matrix.device }}-
+
+      - name: 缓存 ccache
+        uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: ccache-${{ matrix.device }}-${{ github.run_id }}
+          restore-keys: |
+            ccache-${{ matrix.device }}-
+
+      - name: 更新 feeds
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: 生成 .config（机型 + 插件开关）
+        run: |
+          set -euo pipefail
+
+          IPTV_PKGS="luci-app-zte-iptv zte-iptv-omcproxy zte-iptv-msd luci-i18n-zte-iptv-zh-cn"
+          PRISM_PKGS="luci-app-prism"
+          FLOWPROXY_PKGS="luci-app-flowproxy"
+          DAE_PKGS="dae"
+          MCFAST_PKGS="mcfast"
+          FWUPDATE_PKGS="fwupdate luci-app-fwupdate"
+          LXC_PKGS="luci-app-lxc"
+          AERO_PKGS="luci-theme-aerowrt"
+
+          enable()  { for p in "$@"; do echo "CONFIG_PACKAGE_$p=y"                >> .config; done; }
+          disable() { for p in "$@"; do echo "# CONFIG_PACKAGE_$p is not set"    >> .config; done; }
+
+          : > .config
+          echo "CONFIG_TARGET_zte=y"                                    >> .config
+          echo "CONFIG_TARGET_zte_zx279133=y"                           >> .config
+          echo "CONFIG_TARGET_zte_zx279133_DEVICE_${DEVICE}=y"          >> .config
+          echo "# CONFIG_TARGET_zte_zx279133_DEVICE_Default is not set" >> .config
+          echo "CONFIG_CCACHE=y"                                        >> .config
+
+          if [ "$INITRAMFS" = "true" ]; then
+            echo "CONFIG_TARGET_ROOTFS_INITRAMFS=y" >> .config
+          fi
+
+          if [ "$PLUGIN_IPTV" = "true" ];        then enable $IPTV_PKGS;      else disable $IPTV_PKGS; fi
+          if [ "$PLUGIN_PRISM" = "true" ];       then enable $PRISM_PKGS;     else disable $PRISM_PKGS; fi
+          if [ "$PLUGIN_FLOWPROXY" = "true" ];   then enable $FLOWPROXY_PKGS; else disable $FLOWPROXY_PKGS; fi
+          if [ "$PLUGIN_DAE" = "true" ];         then enable $DAE_PKGS;       else disable $DAE_PKGS; fi
+          if [ "$PLUGIN_MCFAST" = "true" ];      then enable $MCFAST_PKGS;    else disable $MCFAST_PKGS; fi
+          if [ "$PLUGIN_FWUPDATE" = "true" ];    then enable $FWUPDATE_PKGS;   else disable $FWUPDATE_PKGS; fi
+          if [ "$PLUGIN_LXC" = "true" ];         then enable $LXC_PKGS;       else disable $LXC_PKGS; fi
+          if [ "$THEME_AEROWRT" = "true" ];      then enable $AERO_PKGS;      else disable $AERO_PKGS; fi
+
+          make defconfig
+
+          # 额外剔除
+          if [ -n "${STRIP// /}" ]; then
+            IFS=',' read -ra STRIPS <<< "$STRIP"
+            for p in "${STRIPS[@]}"; do
+              p="$(echo "$p" | xargs)"
+              [ -n "$p" ] || continue
+              echo "# CONFIG_PACKAGE_$p is not set" >> .config
+            done
+            make defconfig
+          fi
+
+          # 额外新增（defconfig 之后再补一次，确保依赖被重新解析）
+          if [ -n "${EXTRA// /}" ]; then
+            IFS=',' read -ra EXTRAS <<< "$EXTRA"
+            for p in "${EXTRAS[@]}"; do
+              p="$(echo "$p" | xargs)"
+              [ -n "$p" ] || continue
+              echo "CONFIG_PACKAGE_$p=y" >> .config
+            done
+            make defconfig
+          fi
+
+          echo "=== 校验机型 ==="
+          grep -q "^CONFIG_TARGET_zte_zx279133_DEVICE_${DEVICE}=y$" .config \
+            || { echo "ERROR: 机型 ${DEVICE} 未选中，检查 target profile 名" >&2; exit 1; }
+
+          echo "=== 校验插件 ==="
+          check_on()  { grep -q "^CONFIG_PACKAGE_$1=y$" .config && echo "  [on ] $1" || echo "  [MISS] $1 （可能不存在或依赖冲突，仅告警）"; }
+          check_off() { grep -q "^CONFIG_PACKAGE_$1=y$" .config && echo "  [WARN] $1 仍为 =y" || echo "  [off] $1"; }
+
+          if [ "$PLUGIN_IPTV" = "true" ];      then for p in $IPTV_PKGS;      do check_on "$p"; done; else for p in $IPTV_PKGS;      do check_off "$p"; done; fi
+          if [ "$PLUGIN_PRISM" = "true" ];     then for p in $PRISM_PKGS;     do check_on "$p"; done; else for p in $PRISM_PKGS;     do check_off "$p"; done; fi
+          if [ "$PLUGIN_FLOWPROXY" = "true" ]; then for p in $FLOWPROXY_PKGS; do check_on "$p"; done; else for p in $FLOWPROXY_PKGS; do check_off "$p"; done; fi
+          if [ "$PLUGIN_DAE" = "true" ];       then for p in $DAE_PKGS;       do check_on "$p"; done; else for p in $DAE_PKGS;       do check_off "$p"; done; fi
+          if [ "$PLUGIN_MCFAST" = "true" ];    then for p in $MCFAST_PKGS;    do check_on "$p"; done; else for p in $MCFAST_PKGS;    do check_off "$p"; done; fi
+          if [ "$PLUGIN_FWUPDATE" = "true" ];  then for p in $FWUPDATE_PKGS;   do check_on "$p"; done; else for p in $FWUPDATE_PKGS;   do check_off "$p"; done; fi
+          if [ "$PLUGIN_LXC" = "true" ];       then for p in $LXC_PKGS;       do check_on "$p"; done; else for p in $LXC_PKGS;       do check_off "$p"; done; fi
+          if [ "$THEME_AEROWRT" = "true" ];    then for p in $AERO_PKGS;      do check_on "$p"; done; else for p in $AERO_PKGS;      do check_off "$p"; done; fi
+
+          echo "=== 关键项 ==="
+          grep -E "^CONFIG_TARGET_(zte|zte_zx279133_DEVICE)|^CONFIG_TARGET_ROOTFS_INITRAMFS" .config || true
+
+      - name: 预下载源码包
+        run: |
+          make download -j"$(nproc)" V=s || make download -j1 V=s \
+            || echo "WARN: 部分包未预下载成功，编译阶段会自动补下"
+
+      - name: 编译
+        run: |
+          set -o pipefail
+          make -j"$(nproc)" 2>&1 | tee build.log | tail -n 400
+
+      - name: 失败时串行重试（便于定位）
+        if: failure()
+        run: |
+          set -o pipefail
+          make -j1 V=s 2>&1 | tee build-retry.log | tail -n 600
+
+      - name: 上传编译日志（失败时）
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log-${{ matrix.device }}
+          path: |
+            build.log
+            build-retry.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: 收集产物
+        run: |
+          mkdir -p out
+          find bin/targets/zte/zx279133 -maxdepth 1 -type f \
+            \( -name '*.bin' -o -name '*.itb' -o -name '*.tar' -o -name '*.sha256' \) \
+            -exec cp -v {} out/ \;
+          cp -v .config out/config-${DEVICE}.txt
+          ls -lh out/
+
+      - name: 上传固件
+        uses: actions/upload-artifact@v4
+        with:
+          name: zwrt-${{ matrix.device }}
+          path: out/
+          if-no-files-found: error
+          retention-days: 30
+
+  release:
+    name: 发布 Release
+    needs: build
+    if: ${{ always() && needs.build.result != 'cancelled' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: 下载全部机型产物
+        if: ${{ inputs.publish_release }}
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          pattern: zwrt-*
+          merge-multiple: true
+
+      - name: 列出待发布文件
+        if: ${{ inputs.publish_release }}
+        run: ls -lh artifacts/
+
+      - name: 创建 Release
+        if: ${{ inputs.publish_release }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: zwrt-${{ github.run_number }}
+          name: ZWRT 云编译 #${{ github.run_number }}
+          body: |
+            由 GitHub Actions 自动编译。
+            机型：${{ inputs.device }}
+            提交：${{ github.sha }}
+            插件开关：IPTV=${{ inputs.p_iptv }}，Prism=${{ inputs.p_prism }}，FlowProxy=${{ inputs.p_flowproxy }}，dae=${{ inputs.p_dae }}，mcfast=${{ inputs.p_mcfast }}，fwupdate=${{ inputs.p_fwupdate }}，lxc=${{ inputs.p_lxc }}，AeroWRT=${{ inputs.p_aerowrt }}
+            额外包：${{ inputs.extra_packages }}
+          files: artifacts/*
+          generate_release_notes: false
+          draft: false
 
