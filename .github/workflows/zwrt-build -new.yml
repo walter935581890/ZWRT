@@ -1,0 +1,445 @@
+# 放到你自己仓库的 .github/workflows/zwrt-build.yml
+# 上游源码：https://github.com/fxfall/ZWRT（默认分支 next）
+# 用法：Actions → Build ZWRT Firmware → Run workflow → 选机型/分支/插件 → Run
+# 产物：Actions 的 Artifacts 与 Release 各一份
+name: Build ZWRT Firmware new
+
+on:
+  workflow_dispatch:
+    inputs:
+      device:
+        description: "机型（Target Profile）"
+        required: true
+        default: "zte_f7015tv3"
+        type: choice
+        options:
+          - zte_f7015tv3
+          - zte_f7005tv3
+          - zte_f7005mv3
+          - zte_f7015uv3b
+          - zte_f7615uv3b
+          - zte_g7615
+          - zte_g7615av5
+          - zte_g7615v2
+          - zte_g7715v5
+          - skyworth_sk-d840n
+          - skyworth_sk-d849n-cu
+          - star_sg350h
+          - cmdc_hx5-9salite
+          - zte_zxslc-sr1010
+          - zte_zxslc-sr1010-max
+      branch:
+        description: "上游分支（next = 测试版 v3.0，master = 稳定版）"
+        required: true
+        default: "next"
+        type: choice
+        options:
+          - next
+          - master
+      with_rtp2httpd:
+        description: "内置 rtp2httpd（IPTV 组播/RTSP 转 HTTP）"
+        required: true
+        default: true
+        type: boolean
+      with_zh_cn:
+        description: "LuCI 中文语言包"
+        required: true
+        default: true
+        type: boolean
+      plugins:
+        description: "额外插件包名，空格/逗号分隔（如 luci-app-ttyd,nano,tcpdump）"
+        required: false
+        default: ""
+        type: string
+      custom_files:
+        description: "可选：自定义 files/ 目录压缩包直链（.tar.gz / .zip），解压后覆盖进镜像"
+        required: false
+        default: ""
+        type: string
+      initramfs:
+        description: "同时生成 initramfs.itb 内存引导镜像（救砖用，G7615/G7715V5 必生成）"
+        required: true
+        default: true
+        type: boolean
+      use_ccache:
+        description: "启用 ccache 加速（跨构建复用）"
+        required: true
+        default: true
+        type: boolean
+      release:
+        description: "编译完成后创建 Release 便于下载"
+        required: true
+        default: true
+        type: boolean
+      pon_sn:
+        description: "PON SN（可选，例 ZTEG12345678）"
+        required: false
+        default: ""
+        type: string
+      pon_mac:
+        description: "PON MAC（可选，例 00:1a:2b:3c:4d:5e）"
+        required: false
+        default: ""
+        type: string
+      pon_loid:
+        description: "LOID（可选）"
+        required: false
+        default: ""
+        type: string
+      pon_loid_password:
+        description: "LOID 密码（可选）"
+        required: false
+        default: ""
+        type: string
+      pon_mode:
+        description: "PON 模式（填了上面任一参数才生效）"
+        required: true
+        default: "xgpon"
+        type: choice
+        options:
+          - xgpon
+          - gpon
+          - auto
+
+permissions:
+  contents: write
+
+concurrency:
+  group: zwrt-build-${{ inputs.device }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build ${{ inputs.device }} (${{ inputs.branch }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    env:
+      DEVICE: ${{ inputs.device }}
+      EXTRA_PLUGINS: ${{ inputs.plugins }}
+      WITH_RTP2HTTPD: ${{ inputs.with_rtp2httpd }}
+      WITH_ZH_CN: ${{ inputs.with_zh_cn }}
+      WITH_INITRAMFS: ${{ inputs.initramfs }}
+      WITH_CCACHE: ${{ inputs.use_ccache }}
+      CUSTOM_FILES: ${{ inputs.custom_files }}
+      PON_SN: ${{ inputs.pon_sn }}
+      PON_MAC: ${{ inputs.pon_mac }}
+      PON_LOID: ${{ inputs.pon_loid }}
+      PON_LOID_PASS: ${{ inputs.pon_loid_password }}
+      PON_MODE: ${{ inputs.pon_mode }}
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+    steps:
+      # 拉取 fxfall/ZWRT 最新源码（不是本仓库），所以永远跟上游同步
+      - name: 拉取上游源码
+        uses: actions/checkout@v4
+        with:
+          repository: fxfall/ZWRT
+          ref: ${{ inputs.branch }}
+          fetch-depth: 1
+
+      - name: 记录源码版本
+        run: |
+          echo "=== ${{ inputs.branch }} @ $(git rev-parse --short HEAD) ==="
+          git log -1 --format='提交：%h%n作者：%an%n时间：%ad%n说明：%s' --date=iso
+          git rev-parse HEAD > /tmp/upstream_commit.txt
+
+      - name: 清理磁盘并增加 swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost \
+                      /usr/local/.ghcup /usr/share/swift /opt/microsoft /usr/local/graalvm \
+                      /opt/hostedtoolcache/CodeQL 2>/dev/null || true
+          sudo docker image prune -af 2>/dev/null || true
+          swap_kb=$(awk '/^SwapTotal:/ {print $2}' /proc/meminfo)
+          swap_kb=${swap_kb:-0}
+          if [ "$swap_kb" -ge 2097152 ]; then
+            echo "现有 swap $((swap_kb / 1024)) MiB，跳过创建"
+          else
+            echo "现有 swap $((swap_kb / 1024)) MiB，创建 4G"
+            sudo swapoff -a || true
+            sudo rm -f /swapfile
+            sudo fallocate -l 4G /swapfile 2>/dev/null \
+              || sudo dd if=/dev/zero of=/swapfile bs=1M count=4096 status=none
+            sudo chmod 600 /swapfile
+            sudo mkswap /swapfile >/dev/null
+            sudo swapon /swapfile
+          fi
+          swapon --show || true
+          df -h / && free -h
+
+      - name: 安装编译依赖
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            ack antlr3 asciidoc autoconf automake autopoint bc binutils bison build-essential \
+            bzip2 ccache clang cmake cpio curl device-tree-compiler ecj fastjar file flex gawk \
+            gettext gcc-multilib g++-multilib git gnutls-dev gperf haveged help2man intltool \
+            lib32gcc-s1 libc6-dev-i386 libelf-dev libglib2.0-dev libgmp3-dev libltdl-dev \
+            libmpc-dev libmpfr-dev libncurses-dev libpython3-dev libreadline-dev libssl-dev \
+            libtool libyaml-dev libz-dev lld llvm lrzsz mkisofs msmtp nano ninja-build p7zip \
+            p7zip-full patch pkgconf python3 python3-pip python3-ply python3-docutils \
+            python3-pyelftools qemu-utils re2c rsync scons squashfs-tools subversion swig \
+            texinfo uglifyjs upx-ucl unzip u-boot-tools vim wget xmlto xxd zlib1g-dev zstd kmod
+          gcc --version | head -1
+          clang --version | head -1
+          df -h /
+
+      - name: 更新 feeds
+        run: |
+          for i in 1 2 3; do
+            ./scripts/feeds update -a && break
+            echo "feeds update 失败，5 秒后重试（$i/3）"
+            sleep 5
+          done
+          ./scripts/feeds install -a
+
+      - name: 集成 rtp2httpd
+        if: env.WITH_RTP2HTTPD == 'true'
+        run: |
+          set -euo pipefail
+          if [ -d package/rtp2httpd ] || find package feeds -maxdepth 3 -type d -name rtp2httpd 2>/dev/null | grep -q .; then
+            echo "源码树/feeds 已自带 rtp2httpd，直接使用"
+            exit 0
+          fi
+          git clone --depth 1 https://github.com/stackia/rtp2httpd.git /tmp/rtp2httpd-src
+          mkdir -p package/rtp2httpd
+          cp -r /tmp/rtp2httpd-src/openwrt-support/rtp2httpd package/rtp2httpd/rtp2httpd
+          cp -r /tmp/rtp2httpd-src/openwrt-support/luci-app-rtp2httpd package/rtp2httpd/luci-app-rtp2httpd
+          mv package/rtp2httpd/rtp2httpd/Makefile.versioned package/rtp2httpd/rtp2httpd/Makefile
+          mv package/rtp2httpd/luci-app-rtp2httpd/Makefile.versioned package/rtp2httpd/luci-app-rtp2httpd/Makefile
+          echo "rtp2httpd 版本：$(grep -m1 '^RELEASE_VERSION' package/rtp2httpd/rtp2httpd/Makefile || true)"
+
+      - name: 注入自定义 files
+        if: env.CUSTOM_FILES != ''
+        run: |
+          set -euo pipefail
+          curl -fL --retry 3 --retry-delay 2 -o /tmp/custom_files.pkg "$CUSTOM_FILES"
+          rm -rf /tmp/cf && mkdir -p /tmp/cf
+          case "$CUSTOM_FILES" in
+            *.zip)            unzip -o -q /tmp/custom_files.pkg -d /tmp/cf ;;
+            *.tar.gz|*.tgz|*.tar.xz|*.txz|*.tar)
+                              tar -xf /tmp/custom_files.pkg -C /tmp/cf ;;
+            *) echo "::error::只支持 .tar.gz / .tar.xz / .zip"; exit 1 ;;
+          esac
+          # 压缩包如果只有一层顶层目录，自动下钻
+          if [ "$(find /tmp/cf -maxdepth 1 -mindepth 1 | wc -l)" = "1" ] \
+             && [ -d "$(find /tmp/cf -maxdepth 1 -mindepth 1)" ]; then
+            src="$(find /tmp/cf -maxdepth 1 -mindepth 1)"
+          else
+            src=/tmp/cf
+          fi
+          mkdir -p files
+          cp -a "$src/." files/
+          echo "已注入文件："
+          find files -maxdepth 2 | head -n 50
+
+      - name: 生成 .config 并校验
+        run: |
+          set -euo pipefail
+          : > .config
+          add() { printf '%s\n' "$1" >> .config; }
+          add "CONFIG_TARGET_zte=y"
+          add "CONFIG_TARGET_zte_zx279133=y"
+          add "CONFIG_TARGET_zte_zx279133_DEVICE_${DEVICE}=y"
+          # G7615 / G7715V5 现阶段只有内存引导镜像，必须带上 initramfs
+          case "${DEVICE}" in
+            zte_g7615|zte_g7715v5)
+              echo "::notice::${DEVICE} 当前上游只产出 initramfs.itb，强制开启 INITRAMFS"
+              add "CONFIG_TARGET_ROOTFS_INITRAMFS=y"
+              ;;
+            *)
+              if [ "${WITH_INITRAMFS}" = "true" ]; then
+                add "CONFIG_TARGET_ROOTFS_INITRAMFS=y"
+              fi
+              ;;
+          esac
+          if [ "${WITH_CCACHE}" = "true" ]; then
+            add "CONFIG_CCACHE=y"
+          fi
+          # 需要校验的插件清单
+          checked=/tmp/checked_plugins.txt
+          : > "$checked"
+          if [ "${WITH_RTP2HTTPD}" = "true" ]; then
+            for p in rtp2httpd luci-app-rtp2httpd; do
+              add "CONFIG_PACKAGE_${p}=y"
+              printf '%s\n' "$p" >> "$checked"
+            done
+          fi
+          if [ "${WITH_ZH_CN}" = "true" ]; then
+            for p in luci-i18n-base-zh-cn luci-i18n-firewall-zh-cn; do
+              add "CONFIG_PACKAGE_${p}=y"
+              printf '%s\n' "$p" >> "$checked"
+            done
+          fi
+          # 手填插件：支持空格 / 逗号 / 顿号 / 分号，忽略 + 与 CONFIG_PACKAGE_ 前缀
+          extra=/tmp/extra_plugins.txt
+          : > "$extra"
+          if [ -n "$(printf '%s' "${EXTRA_PLUGINS}" | tr -d '[:space:]')" ]; then
+            while IFS= read -r pkg; do
+              pkg="${pkg#+}"
+              pkg="${pkg#CONFIG_PACKAGE_}"
+              [ -n "$pkg" ] || continue
+              printf '%s\n' "$pkg" >> "$extra"
+              add "CONFIG_PACKAGE_${pkg}=y"
+            done < <(printf '%s\n' "${EXTRA_PLUGINS}" | sed 's/[，、,;]/ /g' | tr -s ' \t' '\n' | sort -u)
+          fi
+          make defconfig
+          echo "==== 机型校验 ===="
+          # 带 - 的机型名在 Kconfig 里可能被统一成 _，两边都归一化后比对
+          norm() { printf '%s' "$1" | tr -d -- '-_'; }
+          want="$(norm "${DEVICE}")"
+          hit=""
+          for sym in $(grep -oE "^CONFIG_TARGET_zte_zx279133_DEVICE_[^=]+=y" .config | sed 's/^CONFIG_TARGET_zte_zx279133_DEVICE_//; s/=y$//'); do
+            if [ "$(norm "$sym")" = "$want" ]; then hit="$sym"; break; fi
+          done
+          if [ -z "$hit" ]; then
+            echo "::error::机型 ${DEVICE} 在当前源码树里不存在，可用机型："
+            ls target/linux/zte/image/boards/community/ 2>/dev/null | sed 's/\.mk$//' || true
+            grep -oE '^TARGET_DEVICES \+= .*' target/linux/zte/image/*.mk | sed 's/.*+= //' || true
+            exit 1
+          fi
+          echo "OK: ${DEVICE}"
+          echo "==== 插件校验 ===="
+          missing=()
+          while IFS= read -r pkg; do
+            [ -n "$pkg" ] || continue
+            grep -qF "CONFIG_PACKAGE_${pkg}=y" .config || missing+=("$pkg")
+          done < "$checked"
+          if [ ${#missing[@]} -gt 0 ]; then
+            echo "::warning::以下插件没进固件（feeds 里没有或依赖不满足）：${missing[*]}"
+            printf '%s\n' "${missing[@]}" > /tmp/missing_plugins.txt
+          else
+            : > /tmp/missing_plugins.txt
+          fi
+          while IFS= read -r pkg; do
+            [ -n "$pkg" ] || continue
+            grep -qF "CONFIG_PACKAGE_${pkg}=y" .config \
+              || echo "::warning::插件 ${pkg} 未生效（包名可能不在 feeds 里）"
+          done < "$extra"
+          echo "==== 关键配置 ===="
+          grep -E "^CONFIG_(TARGET_zte_zx279133_DEVICE_|PACKAGE_(rtp2httpd|luci-app-rtp2httpd|luci-i18n))" .config | head -n 30 || true
+
+      - name: 写入 PON 身份（可选）
+        run: |
+          set -euo pipefail
+          if [ -z "${PON_SN}${PON_MAC}${PON_LOID}${PON_LOID_PASS}" ]; then
+            echo "未填 PON 参数，跳过"
+            exit 0
+          fi
+          mkdir -p files/etc/uci-defaults
+          {
+            echo '#!/bin/sh'
+            echo '# 首次启动写入 PON 身份，执行后自删'
+            echo '[ -f /etc/config/pon ] || touch /etc/config/pon'
+            echo 'uci -q get pon.main >/dev/null 2>&1 || uci set pon.main=pon'
+            echo "uci -q set pon.main.enabled='1'"
+            echo "uci -q set pon.main.mode='${PON_MODE}'"
+            if [ -n "$PON_SN" ];          then echo "uci -q set pon.main.serial_number='${PON_SN}'"; fi
+            if [ -n "$PON_MAC" ];         then echo "uci -q set pon.main.macaddr='${PON_MAC}'"; fi
+            if [ -n "$PON_LOID" ];        then echo "uci -q set pon.main.loid='${PON_LOID}'"; fi
+            if [ -n "$PON_LOID_PASS" ];   then echo "uci -q set pon.main.loid_password='${PON_LOID_PASS}'"; fi
+            echo 'uci -q commit pon'
+            echo '[ -x /usr/sbin/zte-ponctl ] && zte-ponctl apply --reinit >/dev/null 2>&1 || true'
+            echo 'exit 0'
+          } > files/etc/uci-defaults/99-pon-identity
+          chmod +x files/etc/uci-defaults/99-pon-identity
+          cat files/etc/uci-defaults/99-pon-identity
+
+      - name: 恢复 ccache
+        if: env.WITH_CCACHE == 'true'
+        uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: zwrt-ccache-${{ inputs.branch }}-${{ inputs.device }}-${{ hashFiles('.config') }}
+          restore-keys: |
+            zwrt-ccache-${{ inputs.branch }}-${{ inputs.device }}-
+            zwrt-ccache-
+
+      - name: 下载源码包
+        run: |
+          for i in 1 2 3; do
+            echo "第 $i 轮 make download"
+            if make -j8 download; then
+              echo "download 完成"
+              break
+            fi
+            echo "有包没下下来，重试"
+          done
+
+      - name: 编译固件
+        run: |
+          set -o pipefail
+          echo "开始：$(date '+%F %T')"
+          make -j"$(nproc)" 2>&1 | tee build.log \
+            || { echo "首次编译失败，串行重试一次"; make -j1 2>&1 | tee -a build.log; }
+          echo "结束：$(date '+%F %T')"
+
+      - name: ccache 统计
+        if: always() && env.WITH_CCACHE == 'true'
+        run: ccache -s || true
+
+      - name: 汇总产物
+        if: always()
+        run: |
+          OUT=bin/targets/zte/zx279133
+          {
+            echo "## ZWRT 编译：\`${DEVICE}\`"
+            echo ""
+            echo "- 分支：\`${{ inputs.branch }}\` @ \`$(cat /tmp/upstream_commit.txt 2>/dev/null | cut -c1-7)\`"
+            echo "- rtp2httpd：${WITH_RTP2HTTPD} / 中文：${WITH_ZH_CN} / initramfs：${WITH_INITRAMFS}"
+            if [ -s /tmp/extra_plugins.txt ]; then
+              echo "- 手填插件：\`$(tr '\n' ' ' < /tmp/extra_plugins.txt)\`"
+            fi
+            if [ -s /tmp/missing_plugins.txt ]; then
+              echo "- 未生效：\`$(tr '\n' ' ' < /tmp/missing_plugins.txt)\`"
+            fi
+            echo ""
+            echo '```'
+            ls -lh "$OUT" 2>/dev/null | grep -vE '^(total|d)' || echo "无产物"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 上传固件
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ZWRT-${{ inputs.device }}-${{ github.run_number }}
+          if-no-files-found: warn
+          retention-days: 30
+          path: |
+            bin/targets/zte/zx279133/*sysupgrade*
+            bin/targets/zte/zx279133/*initramfs*
+            bin/targets/zte/zx279133/*.itb
+            bin/targets/zte/zx279133/*.bin
+            bin/targets/zte/zx279133/sha256sums
+            bin/targets/zte/zx279133/*.manifest
+            bin/targets/zte/zx279133/config.buildinfo
+            .config
+
+      - name: 上传编译日志（失败时）
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log-${{ inputs.device }}-${{ github.run_number }}
+          if-no-files-found: warn
+          retention-days: 7
+          path: build.log
+
+      - name: 创建 Release
+        if: success() && inputs.release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: zwrt-${{ inputs.device }}-${{ github.run_number }}
+          name: ZWRT ${{ inputs.device }} #${{ github.run_number }}
+          fail_on_unmatched_files: false
+          body: |
+            机型：`${{ inputs.device }}`
+            分支：`${{ inputs.branch }}` @ `${{ github.sha }}`
+            rtp2httpd：${{ inputs.with_rtp2httpd }} / 中文：${{ inputs.with_zh_cn }}
+            源码：https://github.com/fxfall/ZWRT
+            构建记录：${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+            `*sysupgrade*`：正式固件，`sysupgrade -n` 刷入；`*initramfs.itb`：TTL + TFTP 内存引导 / 救砖。
+            刷机前请先整片备份原厂闪存与校准分区。
+          files: |
+            bin/targets/zte/zx279133/*sysupgrade*
+            bin/targets/zte/zx279133/*initramfs*
+            bin/targets/zte/zx279133/sha256sums
+#（注：内容由AI生成）
