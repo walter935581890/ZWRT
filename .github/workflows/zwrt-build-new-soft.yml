@@ -8,7 +8,7 @@
 #   首次启动由 uci-defaults 自动 apk add 装好，日志见 /etc/zwrt-soft.log
 # 用法：Actions → Build ZWRT Firmware (upstream) → Run workflow → 选机型/分支 → Run
 # 产物：Actions Artifacts + Release 各一份
-name: Build ZWRT Firmware (upstream)
+name: Build ZWRT Firmware (upstream-soft)
 
 on:
   workflow_dispatch:
